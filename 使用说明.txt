@@ -1,0 +1,63 @@
+视线追踪视频分析工具 — 使用说明
+================================
+
+安装位置
+--------
+主目录:   D:\GazeTracker
+中文入口: D:\视线追踪视频分析  （Junction，指向同一文件夹）
+
+
+这是什么
+--------
+用 Python + MediaPipe Face Landmarker（含虹膜 landmark）做人脸 / 虹膜与头部姿态检测，
+在视频上叠加：
+  · 从双眼射出的彩色视线激光
+  · 底部眼睛特写框
+  · 右上角实时角度仪表盘（Yaw / Pitch / Roll + Gaze）
+
+处理完成后保存 H.264 MP4，界面可预览并下载；尽量保留原音轨（优先系统 ffmpeg）。
+
+
+如何启动
+--------
+1. 打开 D:\GazeTracker 或 D:\视线追踪视频分析
+2. 双击「启动.bat」
+3. 选择界面：
+     1 = Gradio 网页界面（默认，自动打开浏览器 http://127.0.0.1:7860）
+     2 = Tkinter 桌面窗口（更轻量，不依赖浏览器）
+4. 选择/上传视频 → 调参数 → 开始分析 → 预览/打开结果
+
+手动启动：
+  cd /d D:\GazeTracker
+  venv\Scripts\activate
+  python app.py        REM Gradio
+  python app_tk.py     REM Tkinter
+
+
+已验证环境
+----------
+- Windows + Python 3.12（D:\conda_envs\myEnvironment 创建的 venv）
+- mediapipe==0.10.18（Tasks API FaceLandmarker，不是已移除的 mp.solutions）
+- gradio==4.44.1 + 配套 fastapi/starlette/jinja2 钉死版本
+- 本机 ffmpeg 可用时用于 H.264 与音轨合并
+
+
+参数
+----
+- 视线灵敏度 / 激光长度 / 激光颜色 / 平滑
+- 开关：激光、角度仪表盘、眼睛特写
+
+
+输出
+----
+D:\GazeTracker\output\
+
+
+注意
+----
+1. 不要用 Anaconda base 的 Python 3.13 重建 venv；请用 3.12：
+     D:\conda_envs\myEnvironment\python.exe -m venv venv
+2. 若 pip 报 SOCKS/代理错误，启动脚本会清空代理变量。
+3. 模型文件: models\face_landmarker.task
+   https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+4. 无人脸时画面提示 No face detected，仍会正常导出视频。
