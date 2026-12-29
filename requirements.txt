@@ -12,3 +12,4 @@ Pillow==10.4.0
 imageio-ffmpeg==0.5.1
 markupsafe==2.1.5
 anyio==4.6.2.post1
+matplotlib>=3.7,<3.10

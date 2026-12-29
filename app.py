@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""视线追踪视频分析工具 — Gradio 界面"""
+"""视线追踪视频分析工具 — Gradio 界面（多人版）"""
 from __future__ import annotations
 
 import os
@@ -99,6 +99,7 @@ def run_analyze(
     show_dashboard,
     show_eye_closeup,
     smooth,
+    max_faces,
 ):
     if video is None:
         raise gr.Error("请先上传或选择一个本地视频文件")
@@ -124,6 +125,7 @@ def run_analyze(
         show_dashboard=bool(show_dashboard),
         show_eye_closeup=bool(show_eye_closeup),
         smooth=float(smooth),
+        max_faces=int(max_faces),
     )
 
     try:
@@ -140,22 +142,24 @@ CSS = """
 footer { display: none !important; }
 """
 
-with gr.Blocks(title="视线追踪视频分析", css=CSS, theme=gr.themes.Soft()) as demo:
+with gr.Blocks(title="视线追踪视频分析（多人）", css=CSS, theme=gr.themes.Soft()) as demo:
     gr.Markdown(
         """
-# 视线追踪视频分析工具
-上传本地视频，自动检测虹膜与头部姿态，叠加彩色视线激光、眼睛特写与角度仪表盘。
+# 视线追踪视频分析工具（多人版）
+上传本地视频，自动检测画面中最多 5 张人脸的虹膜与头部姿态，为每人叠加彩色视线激光、眼睛特写与角度读数。
+每人使用不同颜色，并标注「人物1 / 人物2 …」。
 """
     )
     with gr.Row():
         with gr.Column(scale=1):
             video_in = gr.Video(label="选择本地视频")
+            max_faces = gr.Slider(1, 5, value=5, step=1, label="最大人数")
             sensitivity = gr.Slider(0.3, 2.5, value=1.0, step=0.05, label="视线灵敏度")
             laser_length = gr.Slider(0.3, 2.5, value=1.0, step=0.05, label="激光长度")
             laser_color = gr.Dropdown(
-                ["cyan", "magenta", "lime", "orange"],
-                value="cyan",
-                label="激光颜色",
+                ["auto", "cyan", "magenta", "lime", "orange"],
+                value="auto",
+                label="激光颜色（auto=每人不同色）",
             )
             smooth = gr.Slider(
                 0.0, 0.9, value=0.35, step=0.05, label="平滑（越大越稳，延迟越高）"
@@ -180,6 +184,7 @@ with gr.Blocks(title="视线追踪视频分析", css=CSS, theme=gr.themes.Soft()
             show_dashboard,
             show_eye_closeup,
             smooth,
+            max_faces,
         ],
         outputs=[video_out, file_out, status],
     )
@@ -187,8 +192,10 @@ with gr.Blocks(title="视线追踪视频分析", css=CSS, theme=gr.themes.Soft()
     gr.Markdown(
         """
 ### 使用提示
+- 支持同时追踪画面中最多 5 个人（可在参数中调节）。
 - 第一次启动若缺少模型，会自动下载 `face_landmarker.task`（需联网一次）。
-- 人脸尽量清晰；无人脸时会提示 *No face detected*。
+- 人脸尽量清晰、朝向镜头；侧脸或过小的脸可能检测不到。
+- 眼睛特写从画激光之前的干净画面截取，避免被激光挡住。
 - 输出为 H.264 MP4；若系统有 ffmpeg，会尽量保留原视频音轨。
 - 输出文件也保存在本工具目录下的 `output` 文件夹。
 """

@@ -1,4 +1,4 @@
-"""Gaze tracking video processor using MediaPipe Face Landmarker."""
+"""Gaze tracking video processor using MediaPipe Face Landmarker (multi-face)."""
 from __future__ import annotations
 
 import math
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import mediapipe as mp
@@ -17,28 +17,47 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 # MediaPipe Face Mesh landmark indices (478 with iris)
-# Right eye (appears on the left side of the image for a mirrored selfie)
 R_EYE_OUTER, R_EYE_INNER = 33, 133
 R_EYE_TOP, R_EYE_BOTTOM = 159, 145
 R_IRIS = [469, 470, 471, 472]
-# Left eye
 L_EYE_OUTER, L_EYE_INNER = 263, 362
 L_EYE_TOP, L_EYE_BOTTOM = 386, 374
 L_IRIS = [474, 475, 476, 477]
 
-# Head-pose 3D model points (approximate, in mm) for solvePnP
 HEAD_MODEL_POINTS = np.array(
     [
-        (0.0, 0.0, 0.0),        # nose tip
-        (0.0, -63.6, -12.5),    # chin
-        (-43.3, 32.7, -26.0),   # left eye outer corner
-        (43.3, 32.7, -26.0),    # right eye outer corner
-        (-28.9, -28.9, -24.1),  # left mouth corner
-        (28.9, -28.9, -24.1),   # right mouth corner
+        (0.0, 0.0, 0.0),
+        (0.0, -63.6, -12.5),
+        (-43.3, 32.7, -26.0),
+        (43.3, 32.7, -26.0),
+        (-28.9, -28.9, -24.1),
+        (28.9, -28.9, -24.1),
     ],
     dtype=np.float64,
 )
 HEAD_LANDMARK_IDS = [1, 152, 263, 33, 291, 61]
+
+# Distinct BGR colors for up to 8 people
+PERSON_COLORS = [
+    (255, 255, 0),    # cyan
+    (255, 0, 255),    # magenta
+    (0, 255, 0),      # lime
+    (0, 140, 255),    # orange
+    (255, 180, 0),    # sky
+    (180, 105, 255),  # pink
+    (50, 220, 220),   # yellow-green
+    (200, 200, 255),  # light red
+]
+
+COLOR_MAP = {
+    "cyan": (255, 255, 0),
+    "magenta": (255, 0, 255),
+    "lime": (0, 255, 0),
+    "orange": (0, 140, 255),
+    "auto": None,  # per-person palette
+}
+
+DEFAULT_MAX_FACES = 5
 
 
 @dataclass
@@ -48,16 +67,9 @@ class ProcessOptions:
     show_dashboard: bool = True
     show_eye_closeup: bool = True
     laser_length: float = 1.0
-    laser_color: str = "cyan"  # cyan / magenta / lime / orange
-    smooth: float = 0.35  # EMA factor for gaze/pose (0=raw, closer to 1=smoother)
-
-
-COLOR_MAP = {
-    "cyan": (255, 255, 0),
-    "magenta": (255, 0, 255),
-    "lime": (0, 255, 0),
-    "orange": (0, 140, 255),
-}
+    laser_color: str = "auto"  # auto = distinct color per person
+    smooth: float = 0.35
+    max_faces: int = DEFAULT_MAX_FACES
 
 
 def _lm_xy(landmarks, idx: int, w: int, h: int) -> Tuple[float, float]:
@@ -83,11 +95,6 @@ def _eye_center_and_axes(landmarks, outer, inner, top, bottom, w, h):
 
 
 def estimate_gaze_offset(landmarks, w: int, h: int, sensitivity: float):
-    """Return (left_gaze_vec, right_gaze_vec, left_iris, right_iris) in pixel space.
-
-    Gaze vector is a 2D direction in image coordinates (dx, dy), unit-ish scaled.
-    Positive dx = looking toward image-right; positive dy = looking down.
-    """
     results = []
     for outer, inner, top, bottom, iris_idxs in (
         (L_EYE_OUTER, L_EYE_INNER, L_EYE_TOP, L_EYE_BOTTOM, L_IRIS),
@@ -97,24 +104,19 @@ def estimate_gaze_offset(landmarks, w: int, h: int, sensitivity: float):
             landmarks, outer, inner, top, bottom, w, h
         )
         iris = np.array(_iris_center(landmarks, iris_idxs, w, h))
-        # Normalized offset inside the eye
         hx = np.linalg.norm(horiz) + 1e-6
         hy = np.linalg.norm(vert) + 1e-6
-        # Project iris offset onto eye axes
         offset = iris - center
         nx = float(np.dot(offset, horiz / hx) / (hx * 0.5))
         ny = float(np.dot(offset, vert / hy) / (hy * 0.5))
         nx = float(np.clip(nx * sensitivity, -1.5, 1.5))
         ny = float(np.clip(ny * sensitivity, -1.5, 1.5))
-        # Gaze direction in image: combine eye-relative look with a forward bias
         gaze = np.array([nx, ny], dtype=np.float64)
         results.append((gaze, iris, center, hx))
-    # results[0]=left, results[1]=right
     return results[0], results[1]
 
 
 def head_pose_degrees(landmarks, w: int, h: int) -> Tuple[float, float, float]:
-    """Return yaw, pitch, roll in degrees using solvePnP."""
     image_points = np.array(
         [_lm_xy(landmarks, i, w, h) for i in HEAD_LANDMARK_IDS], dtype=np.float64
     )
@@ -129,7 +131,6 @@ def head_pose_degrees(landmarks, w: int, h: int) -> Tuple[float, float, float]:
     if not ok:
         return 0.0, 0.0, 0.0
     rmat, _ = cv2.Rodrigues(rvec)
-    # Decompose to yaw/pitch/roll (camera looking at face)
     sy = math.sqrt(rmat[0, 0] ** 2 + rmat[1, 0] ** 2)
     if sy > 1e-6:
         pitch = math.degrees(math.atan2(-rmat[2, 0], sy))
@@ -143,10 +144,8 @@ def head_pose_degrees(landmarks, w: int, h: int) -> Tuple[float, float, float]:
 
 
 def pose_from_matrix(matrix_4x4) -> Tuple[float, float, float]:
-    """Extract yaw/pitch/roll from facial transformation matrix if available."""
     m = np.array(matrix_4x4, dtype=np.float64).reshape(4, 4)
     r = m[:3, :3]
-    # MediaPipe facial transformation: convert to Euler
     sy = math.sqrt(r[0, 0] ** 2 + r[1, 0] ** 2)
     if sy >= 1e-6:
         pitch = math.degrees(math.atan2(-r[2, 0], sy))
@@ -157,6 +156,16 @@ def pose_from_matrix(matrix_4x4) -> Tuple[float, float, float]:
         yaw = 0.0
         roll = math.degrees(math.atan2(-r[1, 2], r[1, 1]))
     return yaw, pitch, roll
+
+
+def face_centroid(landmarks, w: int, h: int) -> np.ndarray:
+    # Nose tip + both eye outer corners for a stable center
+    pts = [
+        _lm_xy(landmarks, 1, w, h),
+        _lm_xy(landmarks, 33, w, h),
+        _lm_xy(landmarks, 263, w, h),
+    ]
+    return np.mean(np.array(pts, dtype=np.float64), axis=0)
 
 
 def draw_laser(frame, origin, direction, length_px, color_bgr, glow=True):
@@ -200,138 +209,87 @@ def _put_centered(frame, text, cx, baseline, scale, color, thickness):
     )
 
 
-def draw_dashboard(frame, yaw, pitch, roll, gaze_yaw, gaze_pitch):
-    """Top-right head-pose panel with three separate gauges.
+def _get_cjk_font(size: int):
+    """Load a Windows CJK font for Chinese labels."""
+    try:
+        from PIL import ImageFont
+    except Exception:
+        return None
+    candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\arialuni.ttf",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default()
+    except Exception:
+        return None
 
-    Each gauge has its own label (Yaw / Pitch / Roll) and signed value on
-    separate lines underneath, plus the gaze H/V readout at the bottom.
-    Sizes come from measured text widths, so gauges and labels never overlap,
-    from small (~512 px) frames up to 1080p and beyond.
-    """
-    h, w = frame.shape[:2]
-    short = min(w, h)
-    margin = max(4, int(round(short * 0.02)))
-    font = cv2.FONT_HERSHEY_SIMPLEX
 
-    gauges = (
-        ("Yaw", float(yaw), (0, 200, 255)),
-        ("Pitch", float(pitch), (0, 255, 128)),
-        ("Roll", float(roll), (255, 180, 0)),
-    )
-    gaze_text = f"Gaze  H:{gaze_yaw:+.1f}  V:{gaze_pitch:+.1f}"
-
-    # Typography scales with frame size, with a floor so small frames stay readable.
-    s0 = float(np.clip(short / 1000.0, 0.46, 1.1))
-    s = s0
-    for _ in range(16):
-        thick = 1 if s < 0.75 else 2
-        label_scale = s
-        value_scale = s * 1.05
-        title_scale = s * 1.05
-        gaze_scale = s
-
-        label_w = max(_text_size(name, label_scale, thick)[0] for name, _, _ in gauges)
-        value_w = max(_text_size(f"{v:+.0f}", value_scale, thick)[0] for _, v, _ in gauges)
-        value_w = max(value_w, _text_size("-180", value_scale, thick)[0])
-        label_h = _text_size("Pitch", label_scale, thick)[1]
-        value_h = _text_size("-180", value_scale, thick)[1]
-        title_h = _text_size("Head Pose", title_scale, thick)[1]
-        gaze_w, gaze_h, gaze_base = _text_size(gaze_text, gaze_scale, thick)
-
-        radius = int(round(np.clip(short * 0.052 * (s / s0), 14, 64)))
-        arc_thick = max(2, int(round(radius / 8.0)))
-
-        col_gap = max(8, int(round(radius * 0.45)))
-        col_w = max(2 * radius + arc_thick + 2, label_w, value_w) + col_gap
-        pad_x = max(8, int(round(radius * 0.35)))
-        pad_y = max(6, int(round(radius * 0.30)))
-        gap = max(4, int(round(label_h * 0.6)))
-
-        panel_w = max(3 * col_w + 2 * pad_x, gaze_w + 2 * pad_x)
-        panel_h = (
-            pad_y
-            + title_h
-            + gap
-            + radius
-            + gap
-            + label_h
-            + gap
-            + value_h
-            + gap
-            + gaze_h
-            + gaze_base
-            + pad_y
+def _put_cjk(frame, text: str, org, color_bgr, font_size: int = 18):
+    """Draw Chinese/Unicode text with Pillow; fallback to cv2 ASCII."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        cv2.putText(
+            frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_bgr, 2, cv2.LINE_AA
         )
-        if panel_w <= w - 2 * margin and panel_h <= h - 2 * margin:
-            break
-        s *= 0.9
-        if s < 0.22:
-            break
+        return
+    font = _get_cjk_font(font_size)
+    if font is None:
+        cv2.putText(
+            frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_bgr, 2, cv2.LINE_AA
+        )
+        return
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    img = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(img)
+    # Pillow wants RGB
+    color_rgb = (int(color_bgr[2]), int(color_bgr[1]), int(color_bgr[0]))
+    draw.text(org, text, font=font, fill=color_rgb)
+    frame[:, :, :] = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
-    panel_w = int(min(panel_w, max(1, w - 2)))
-    panel_h = int(min(panel_h, max(1, h - 2)))
-    x0 = max(0, w - panel_w - margin)
-    y0 = margin if panel_h + margin <= h else 0
 
+def _cjk_text_size(text: str, font_size: int = 18):
+    font = _get_cjk_font(font_size)
+    if font is None:
+        return _text_size(text, 0.55, 2)[:2]
+    try:
+        bbox = font.getbbox(text)
+        return bbox[2] - bbox[0], bbox[3] - bbox[1]
+    except Exception:
+        return len(text) * font_size, font_size
+
+
+def draw_person_label(frame, centroid, label: str, color_bgr):
+    """Draw 人物N above the face (CJK via Pillow)."""
+    x, y = int(centroid[0]), int(centroid[1])
+    font_size = max(14, int(min(frame.shape[:2]) * 0.028))
+    tw, th = _cjk_text_size(label, font_size)
+    px = max(4, x - tw // 2)
+    py = max(th + 8, y - 30)
     overlay = frame.copy()
-    cv2.rectangle(overlay, (x0, y0), (x0 + panel_w, y0 + panel_h), (20, 20, 20), -1)
-    cv2.addWeighted(overlay, 0.68, frame, 0.32, 0, frame)
-    cv2.rectangle(frame, (x0, y0), (x0 + panel_w, y0 + panel_h), (90, 90, 90), 1)
-
-    cv2.putText(
-        frame,
-        "Head Pose",
-        (x0 + pad_x, y0 + pad_y + title_h),
-        font,
-        title_scale,
-        (255, 255, 255),
-        thick,
-        cv2.LINE_AA,
+    cv2.rectangle(
+        overlay,
+        (px - 4, py - th - 6),
+        (px + tw + 4, py + 6),
+        (20, 20, 20),
+        -1,
     )
-
-    inner_w = panel_w - 2 * pad_x
-    col_eff = inner_w / 3.0
-    arc_cy = y0 + pad_y + title_h + gap + radius
-    label_base = arc_cy + gap + label_h
-    value_base = label_base + gap + value_h
-
-    for i, (label, value, color) in enumerate(gauges):
-        cx = int(round(x0 + pad_x + col_eff * (i + 0.5)))
-        cy = int(round(arc_cy))
-        # Keep each arc inside its own column, leaving a gap to its neighbours.
-        r = int(min(radius, (col_eff - col_gap) / 2.0))
-        r = max(5, r)
-        cv2.ellipse(
-            frame, (cx, cy), (r, r), 0, 180, 360, (70, 70, 70), arc_thick, cv2.LINE_AA
-        )
-        t = (float(np.clip(value, -45, 45)) + 45.0) / 90.0
-        ang = math.radians(180.0 + t * 180.0)
-        ex = int(round(cx + math.cos(ang) * max(1, r - 2)))
-        ey = int(round(cy + math.sin(ang) * max(1, r - 2)))
-        cv2.line(frame, (cx, cy), (ex, ey), color, max(2, arc_thick - 1), cv2.LINE_AA)
-        cv2.circle(
-            frame, (cx, cy), max(2, arc_thick // 2 + 1), (255, 255, 255), -1, cv2.LINE_AA
-        )
-        _put_centered(frame, label, cx, label_base, label_scale, (235, 235, 235), thick)
-        _put_centered(
-            frame, f"{value:+.0f}", cx, value_base, value_scale, color, thick
-        )
-
-    gaze_y = y0 + panel_h - pad_y - gaze_base
-    cv2.putText(
-        frame,
-        gaze_text,
-        (x0 + pad_x, int(round(gaze_y))),
-        font,
-        gaze_scale,
-        (200, 255, 255),
-        thick,
-        cv2.LINE_AA,
-    )
+    cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
+    _put_cjk(frame, label, (px, py - th), color_bgr, font_size)
 
 
-def draw_eye_closeup(frame, landmarks, w, h):
-    """Bottom inset with both eyes magnified."""
+def crop_eye_pair(clean_frame, landmarks, w, h):
+    """Crop both eyes from a clean (pre-laser) frame. Returns BGR image or None."""
     boxes = []
     for outer, inner, top, bottom in (
         (R_EYE_OUTER, R_EYE_INNER, R_EYE_TOP, R_EYE_BOTTOM),
@@ -354,53 +312,152 @@ def draw_eye_closeup(frame, landmarks, w, h):
         x2 = int(min(w - 1, x2 + pad_x))
         y2 = int(min(h - 1, y2 + pad_y))
         if x2 > x1 and y2 > y1:
-            boxes.append(frame[y1:y2, x1:x2].copy())
-
+            boxes.append(clean_frame[y1:y2, x1:x2].copy())
     if not boxes:
-        return
-
-    inset_h = max(70, h // 7)
-    gap = 8
+        return None
+    inset_h = 48
+    gap = 4
     crops = []
     for b in boxes:
         aspect = b.shape[1] / max(1, b.shape[0])
-        ww = int(inset_h * aspect)
+        ww = max(8, int(inset_h * aspect))
         crops.append(cv2.resize(b, (ww, inset_h), interpolation=cv2.INTER_LINEAR))
+    total_w = sum(c.shape[1] for c in crops) + gap * (len(crops) - 1)
+    strip = np.zeros((inset_h, total_w, 3), dtype=np.uint8)
+    cx = 0
+    for c in crops:
+        strip[:, cx : cx + c.shape[1]] = c
+        cx += c.shape[1] + gap
+    return strip
 
-    total_w = sum(c.shape[1] for c in crops) + gap * (len(crops) - 1) + 20
-    total_w = min(total_w, w - 20)
-    x0 = (w - total_w) // 2
-    y0 = h - inset_h - 16
+
+def draw_multi_eye_closeup(frame, person_crops: List[Tuple[str, np.ndarray, tuple]]):
+    """Bottom bar: labeled eye close-ups for each tracked person (from clean crops)."""
+    if not person_crops:
+        return
+    h, w = frame.shape[:2]
+    inset_h = max(56, h // 8)
+    gap = 10
+    label_h = 18
+    prepared = []
+    for label, strip, color in person_crops:
+        if strip is None:
+            continue
+        aspect = strip.shape[1] / max(1, strip.shape[0])
+        ww = int(inset_h * aspect)
+        resized = cv2.resize(strip, (ww, inset_h), interpolation=cv2.INTER_LINEAR)
+        prepared.append((label, resized, color))
+    if not prepared:
+        return
+
+    total_w = sum(p[1].shape[1] for p in prepared) + gap * (len(prepared) - 1) + 24
+    # If too wide, shrink
+    scale = 1.0
+    if total_w > w - 20:
+        scale = (w - 20) / total_w
+        inset_h = max(36, int(inset_h * scale))
+        prepared2 = []
+        for label, img, color in prepared:
+            ww = max(8, int(img.shape[1] * scale))
+            prepared2.append(
+                (label, cv2.resize(img, (ww, inset_h), interpolation=cv2.INTER_LINEAR), color)
+            )
+        prepared = prepared2
+        total_w = sum(p[1].shape[1] for p in prepared) + gap * (len(prepared) - 1) + 24
+
+    total_w = min(total_w, w - 16)
+    x0 = max(8, (w - total_w) // 2)
+    y0 = h - inset_h - label_h - 12
     overlay = frame.copy()
     cv2.rectangle(
-        overlay, (x0 - 6, y0 - 22), (x0 + total_w + 6, y0 + inset_h + 6), (15, 15, 15), -1
+        overlay,
+        (x0 - 8, y0 - 6),
+        (x0 + total_w + 8, y0 + inset_h + label_h + 6),
+        (15, 15, 15),
+        -1,
     )
-    cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
-    cv2.putText(
-        frame,
-        "Eye Close-up",
-        (x0, y0 - 6),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
-        (230, 230, 230),
-        1,
-        cv2.LINE_AA,
-    )
+    cv2.addWeighted(overlay, 0.72, frame, 0.28, 0, frame)
+
     cx = x0
-    for c in crops:
-        ww = min(c.shape[1], x0 + total_w - cx)
+    for label, img, color in prepared:
+        ww = min(img.shape[1], x0 + total_w - cx)
         if ww <= 0:
             break
-        frame[y0 : y0 + inset_h, cx : cx + ww] = c[:, :ww]
-        cv2.rectangle(frame, (cx, y0), (cx + ww - 1, y0 + inset_h - 1), (0, 200, 255), 1)
+        frame[y0 + label_h : y0 + label_h + inset_h, cx : cx + ww] = img[:, :ww]
+        cv2.rectangle(
+            frame,
+            (cx, y0 + label_h),
+            (cx + ww - 1, y0 + label_h + inset_h - 1),
+            color,
+            1,
+        )
+        _put_cjk(frame, label, (cx, y0 + 1), color, max(12, label_h - 2))
         cx += ww + gap
 
 
+def draw_multi_dashboard(frame, people: List[dict]):
+    """Compact top-right per-person readout."""
+    if not people:
+        return
+    h, w = frame.shape[:2]
+    short = min(w, h)
+    margin = max(4, int(round(short * 0.015)))
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    n = len(people)
+    s = float(np.clip(short / 1100.0, 0.42, 0.85))
+    thick = 1 if s < 0.7 else 2
+    title = f"人数: {n}"
+    row_h = int(18 + 14 * s)
+    pad = max(6, int(8 * s))
+    lines = [title]
+    for p in people:
+        lines.append(
+            f"{p['label']} Y:{p['yaw']:+.0f} P:{p['pitch']:+.0f} G:{p['gaze_yaw']:+.0f}/{p['gaze_pitch']:+.0f}"
+        )
+    max_tw = max(_text_size(t, s, thick)[0] for t in lines)
+    panel_w = max_tw + 2 * pad
+    panel_h = pad + len(lines) * row_h + pad
+    panel_w = min(panel_w, w - 2 * margin)
+    panel_h = min(panel_h, h - 2 * margin)
+    x0 = max(0, w - panel_w - margin)
+    y0 = margin
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x0, y0), (x0 + panel_w, y0 + panel_h), (20, 20, 20), -1)
+    cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
+    cv2.rectangle(frame, (x0, y0), (x0 + panel_w, y0 + panel_h), (90, 90, 90), 1)
+
+    font_size = max(12, int(16 * s / 0.55))
+    y = y0 + pad
+    _put_cjk(frame, title, (x0 + pad, y), (255, 255, 255), font_size)
+    for i, p in enumerate(people):
+        y += row_h
+        text = f"{p['label']} Y:{p['yaw']:+.0f} P:{p['pitch']:+.0f} G:{p['gaze_yaw']:+.0f}/{p['gaze_pitch']:+.0f}"
+        _put_cjk(frame, text, (x0 + pad, y), p["color"], max(11, font_size - 1))
+
+
 def find_ffmpeg() -> Optional[str]:
-    # Prefer system ffmpeg, then imageio-ffmpeg
     which = shutil.which("ffmpeg")
     if which:
         return which
+    # Sibling ffmpeg folder (packaged exe layout)
+    here = Path(__file__).resolve().parent
+    for candidate in (
+        here / "ffmpeg" / "ffmpeg.exe",
+        here / "ffmpeg.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    # Packaged: next to exe
+    try:
+        import sys as _sys
+
+        exe_dir = Path(_sys.executable).resolve().parent
+        for c in (exe_dir / "ffmpeg" / "ffmpeg.exe", exe_dir / "ffmpeg.exe"):
+            if c.is_file():
+                return str(c)
+    except Exception:
+        pass
     try:
         import imageio_ffmpeg
 
@@ -409,38 +466,31 @@ def find_ffmpeg() -> Optional[str]:
         return None
 
 
+def sys_executable_dir():
+    import sys
+
+    return str(Path(sys.executable).resolve().parent)
+
+
 def mux_audio_h264(video_no_audio: str, source_video: str, output_path: str) -> str:
-    """Re-encode to H.264 mp4 and copy audio from source when possible."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        # Fallback: just copy the OpenCV output
         shutil.copy2(video_no_audio, output_path)
         return output_path
 
     cmd = [
-        ffmpeg,
-        "-y",
-        "-i",
-        video_no_audio,
-        "-i",
-        source_video,
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0?",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
+        ffmpeg, "-y",
+        "-i", video_no_audio,
+        "-i", source_video,
+        "-map", "0:v:0",
+        "-map", "1:a:0?",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
         "-shortest",
-        "-movflags",
-        "+faststart",
+        "-movflags", "+faststart",
         output_path,
     ]
     try:
@@ -449,22 +499,14 @@ def mux_audio_h264(video_no_audio: str, source_video: str, output_path: str) -> 
         )
         return output_path
     except subprocess.CalledProcessError:
-        # Retry without audio
         cmd2 = [
-            ffmpeg,
-            "-y",
-            "-i",
-            video_no_audio,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
+            ffmpeg, "-y",
+            "-i", video_no_audio,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
             output_path,
         ]
         subprocess.run(
@@ -474,22 +516,73 @@ def mux_audio_h264(video_no_audio: str, source_video: str, output_path: str) -> 
 
 
 class GazeTracker:
-    def __init__(self, model_path: str):
+    """Multi-face gaze tracker with stable person labels across frames."""
+
+    def __init__(self, model_path: str, max_faces: int = DEFAULT_MAX_FACES):
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
+        self.max_faces = max(1, min(int(max_faces), 8))
         base_options = mp_python.BaseOptions(model_asset_path=model_path)
         options = vision.FaceLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,
-            num_faces=1,
+            num_faces=self.max_faces,
             output_facial_transformation_matrixes=True,
             output_face_blendshapes=False,
         )
         self.landmarker = vision.FaceLandmarker.create_from_options(options)
-        self._smooth = None
+        # track_id -> smooth state
+        self._smooth: Dict[int, dict] = {}
+        # track_id -> last centroid
+        self._centroids: Dict[int, np.ndarray] = {}
+        self._next_id = 1
+        # How many frames a track can be missing before recycle
+        self._missed: Dict[int, int] = {}
+        self._max_miss = 15
 
     def close(self):
         self.landmarker.close()
+
+    def _match_tracks(self, detections: List[np.ndarray], frame_diag: float):
+        """Greedy nearest-centroid matching. Returns list of track_ids aligned with detections."""
+        thresh = max(40.0, frame_diag * 0.12)
+        used_tracks = set()
+        assigned = [-1] * len(detections)
+        # Build distance matrix
+        track_ids = list(self._centroids.keys())
+        for di, det in enumerate(detections):
+            best_id = -1
+            best_dist = thresh
+            for tid in track_ids:
+                if tid in used_tracks:
+                    continue
+                d = float(np.linalg.norm(det - self._centroids[tid]))
+                if d < best_dist:
+                    best_dist = d
+                    best_id = tid
+            if best_id >= 0:
+                assigned[di] = best_id
+                used_tracks.add(best_id)
+
+        # New tracks for unmatched detections
+        for di, tid in enumerate(assigned):
+            if tid < 0:
+                new_id = self._next_id
+                self._next_id += 1
+                assigned[di] = new_id
+
+        # Mark missed tracks
+        present = set(assigned)
+        for tid in list(self._centroids.keys()):
+            if tid not in present:
+                self._missed[tid] = self._missed.get(tid, 0) + 1
+                if self._missed[tid] > self._max_miss:
+                    self._centroids.pop(tid, None)
+                    self._smooth.pop(tid, None)
+                    self._missed.pop(tid, None)
+            else:
+                self._missed[tid] = 0
+        return assigned
 
     def process_frame(self, frame_bgr, timestamp_ms: int, opt: ProcessOptions):
         h, w = frame_bgr.shape[:2]
@@ -497,76 +590,127 @@ class GazeTracker:
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
 
+        clean = frame_bgr  # eyes cropped from this before overlays
         out = frame_bgr.copy()
-        yaw = pitch = roll = 0.0
-        gaze_yaw = gaze_pitch = 0.0
+        people_info = []
+        eye_crops = []
 
-        if result.face_landmarks:
-            landmarks = result.face_landmarks[0]
-            left, right = estimate_gaze_offset(landmarks, w, h, opt.sensitivity)
-            left_gaze, left_iris, left_center, left_eye_w = left
-            right_gaze, right_iris, right_center, right_eye_w = right
+        face_lms = result.face_landmarks or []
+        matrices = result.facial_transformation_matrixes or []
 
-            # Combine iris gaze with a mild forward (up-screen) bias so lasers are visible
-            def laser_dir(gaze_xy):
-                # Map normalized eye offsets to screen direction; add slight upward default
-                return np.array([gaze_xy[0], gaze_xy[1] - 0.35], dtype=np.float64)
+        if face_lms:
+            centroids = [face_centroid(lm, w, h) for lm in face_lms]
+            frame_diag = math.hypot(w, h)
+            track_ids = self._match_tracks(centroids, frame_diag)
 
-            # Head pose
-            if result.facial_transformation_matrixes:
-                yaw, pitch, roll = pose_from_matrix(result.facial_transformation_matrixes[0])
-            else:
-                yaw, pitch, roll = head_pose_degrees(landmarks, w, h)
-
-            # Blend head yaw/pitch into gaze direction a bit
-            head_dx = np.clip(yaw / 45.0, -1.5, 1.5)
-            head_dy = np.clip(-pitch / 45.0, -1.5, 1.5)
-            lg = laser_dir(left_gaze) + np.array([head_dx, head_dy]) * 0.45
-            rg = laser_dir(right_gaze) + np.array([head_dx, head_dy]) * 0.45
-
-            # Smooth
-            state = {
-                "lg": lg,
-                "rg": rg,
-                "li": np.array(left_iris),
-                "ri": np.array(right_iris),
-                "yaw": yaw,
-                "pitch": pitch,
-                "roll": roll,
-            }
-            if self._smooth is None or opt.smooth <= 0:
-                self._smooth = state
-            else:
-                a = float(np.clip(opt.smooth, 0.0, 0.95))
-                sm = self._smooth
-                self._smooth = {
-                    "lg": sm["lg"] * a + lg * (1 - a),
-                    "rg": sm["rg"] * a + rg * (1 - a),
-                    "li": sm["li"] * a + state["li"] * (1 - a),
-                    "ri": sm["ri"] * a + state["ri"] * (1 - a),
-                    "yaw": sm["yaw"] * a + yaw * (1 - a),
-                    "pitch": sm["pitch"] * a + pitch * (1 - a),
-                    "roll": sm["roll"] * a + roll * (1 - a),
-                }
-            sm = self._smooth
-            yaw, pitch, roll = sm["yaw"], sm["pitch"], sm["roll"]
-            gaze_yaw = float((sm["lg"][0] + sm["rg"][0]) * 0.5 * 30)
-            gaze_pitch = float((sm["lg"][1] + sm["rg"][1]) * 0.5 * 30)
-
-            color = COLOR_MAP.get(opt.laser_color, COLOR_MAP["cyan"])
             base_len = (0.28 + 0.22 * opt.laser_length) * min(w, h)
+            fixed_color = COLOR_MAP.get(opt.laser_color)
+            use_auto = fixed_color is None or opt.laser_color == "auto"
 
-            if opt.show_laser:
-                draw_laser(out, sm["li"], sm["lg"], base_len, color)
-                draw_laser(out, sm["ri"], sm["rg"], base_len, color)
+            # First pass: crop eyes from clean frame
+            for i, landmarks in enumerate(face_lms):
+                tid = track_ids[i]
+                display = f"人物{tid}"
+                strip = crop_eye_pair(clean, landmarks, w, h) if opt.show_eye_closeup else None
+                color = (
+                    PERSON_COLORS[(tid - 1) % len(PERSON_COLORS)]
+                    if use_auto
+                    else fixed_color
+                )
+                if strip is not None:
+                    eye_crops.append((display, strip, color))
+
+            # Second pass: gaze + lasers + labels
+            for i, landmarks in enumerate(face_lms):
+                tid = track_ids[i]
+                display = f"人物{tid}"
+                color = (
+                    PERSON_COLORS[(tid - 1) % len(PERSON_COLORS)]
+                    if use_auto
+                    else fixed_color
+                )
+                left, right = estimate_gaze_offset(landmarks, w, h, opt.sensitivity)
+                left_gaze, left_iris, left_center, left_eye_w = left
+                right_gaze, right_iris, right_center, right_eye_w = right
+
+                def laser_dir(gaze_xy):
+                    return np.array([gaze_xy[0], gaze_xy[1] - 0.35], dtype=np.float64)
+
+                if i < len(matrices) and matrices[i] is not None:
+                    yaw, pitch, roll = pose_from_matrix(matrices[i])
+                else:
+                    yaw, pitch, roll = head_pose_degrees(landmarks, w, h)
+
+                head_dx = np.clip(yaw / 45.0, -1.5, 1.5)
+                head_dy = np.clip(-pitch / 45.0, -1.5, 1.5)
+                lg = laser_dir(left_gaze) + np.array([head_dx, head_dy]) * 0.45
+                rg = laser_dir(right_gaze) + np.array([head_dx, head_dy]) * 0.45
+
+                state = {
+                    "lg": lg,
+                    "rg": rg,
+                    "li": np.array(left_iris),
+                    "ri": np.array(right_iris),
+                    "yaw": yaw,
+                    "pitch": pitch,
+                    "roll": roll,
+                }
+                if tid not in self._smooth or opt.smooth <= 0:
+                    self._smooth[tid] = state
+                else:
+                    a = float(np.clip(opt.smooth, 0.0, 0.95))
+                    sm = self._smooth[tid]
+                    self._smooth[tid] = {
+                        "lg": sm["lg"] * a + lg * (1 - a),
+                        "rg": sm["rg"] * a + rg * (1 - a),
+                        "li": sm["li"] * a + state["li"] * (1 - a),
+                        "ri": sm["ri"] * a + state["ri"] * (1 - a),
+                        "yaw": sm["yaw"] * a + yaw * (1 - a),
+                        "pitch": sm["pitch"] * a + pitch * (1 - a),
+                        "roll": sm["roll"] * a + roll * (1 - a),
+                    }
+                sm = self._smooth[tid]
+                yaw, pitch, roll = sm["yaw"], sm["pitch"], sm["roll"]
+                gaze_yaw = float((sm["lg"][0] + sm["rg"][0]) * 0.5 * 30)
+                gaze_pitch = float((sm["lg"][1] + sm["rg"][1]) * 0.5 * 30)
+
+                self._centroids[tid] = centroids[i]
+
+                if opt.show_laser:
+                    draw_laser(out, sm["li"], sm["lg"], base_len, color)
+                    draw_laser(out, sm["ri"], sm["rg"], base_len, color)
+
+                draw_person_label(out, centroids[i], display, color)
+
+                people_info.append(
+                    {
+                        "id": tid,
+                        "label": display,
+                        "yaw": yaw,
+                        "pitch": pitch,
+                        "roll": roll,
+                        "gaze_yaw": gaze_yaw,
+                        "gaze_pitch": gaze_pitch,
+                        "color": color,
+                    }
+                )
+
+            # Sort dashboard by id for stability
+            people_info.sort(key=lambda p: p["id"])
+            eye_crops.sort(key=lambda t: t[0])
 
             if opt.show_eye_closeup:
-                draw_eye_closeup(out, landmarks, w, h)
-
+                draw_multi_eye_closeup(out, eye_crops)
             if opt.show_dashboard:
-                draw_dashboard(out, yaw, pitch, roll, gaze_yaw, gaze_pitch)
+                draw_multi_dashboard(out, people_info)
         else:
-            self._smooth = None
+            # No faces this frame — age out tracks gradually via miss counter in match
+            for tid in list(self._centroids.keys()):
+                self._missed[tid] = self._missed.get(tid, 0) + 1
+                if self._missed[tid] > self._max_miss:
+                    self._centroids.pop(tid, None)
+                    self._smooth.pop(tid, None)
+                    self._missed.pop(tid, None)
             cv2.putText(
                 out,
                 "No face detected",
@@ -579,12 +723,9 @@ class GazeTracker:
             )
 
         return out, {
-            "yaw": yaw,
-            "pitch": pitch,
-            "roll": roll,
-            "gaze_yaw": gaze_yaw,
-            "gaze_pitch": gaze_pitch,
-            "face": bool(result.face_landmarks),
+            "faces": len(people_info),
+            "people": people_info,
+            "face": len(people_info) > 0,
         }
 
 
@@ -613,13 +754,11 @@ def process_video(
     fourcc = cv2.VideoWriter_fourcc(*"XVID")
     writer = cv2.VideoWriter(tmp_path, fourcc, fps, (width, height))
     if not writer.isOpened():
-        # Fallback MJPG
-        tmp_path2 = tmp_path.replace(".avi", ".mkv")
-        os.replace(tmp_path, tmp_path2) if False else None
         fourcc = cv2.VideoWriter_fourcc(*"MJPG")
         writer = cv2.VideoWriter(tmp_path, fourcc, fps, (width, height))
 
-    tracker = GazeTracker(model_path)
+    max_faces = max(1, min(int(getattr(options, "max_faces", DEFAULT_MAX_FACES)), 8))
+    tracker = GazeTracker(model_path, max_faces=max_faces)
     frame_idx = 0
     try:
         while True:
